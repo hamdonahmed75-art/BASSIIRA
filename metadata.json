@@ -1,0 +1,6 @@
+{
+  "name": "Baseera — AI Document & Contract Clarity",
+  "description": "Simplify complex contracts, legal documents, spreadsheets, and policies into clear summaries, red flags, and actionable next steps in Arabic, Moroccan Darija, French, and English.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

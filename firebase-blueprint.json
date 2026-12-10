@@ -1,0 +1,189 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated Baseera user profile and language preference.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "User email address",
+          "minLength": 3,
+          "maxLength": 320
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Profile avatar URL",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "enum": ["ar", "darija", "fr", "en"],
+          "description": "Preferred UI and AI analysis language",
+          "maxLength": 16
+        },
+        "onboardingCompleted": {
+          "type": "boolean",
+          "description": "Whether the user completed initial language onboarding"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "photoURL",
+        "preferredLanguage",
+        "onboardingCompleted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DocumentAnalysis": {
+      "title": "DocumentAnalysis",
+      "description": "Simplified AI analysis, risk flags, action plan, and semantic embedding for an uploaded document.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original uploaded file name",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "MIME type of the analyzed document",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "fileSize": {
+          "type": "number",
+          "description": "Size of the uploaded document in bytes"
+        },
+        "language": {
+          "type": "string",
+          "enum": ["ar", "darija", "fr", "en"],
+          "description": "Language of the generated analysis",
+          "maxLength": 16
+        },
+        "title": {
+          "type": "string",
+          "description": "Clear human-readable title of the document",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "documentType": {
+          "type": "string",
+          "description": "Document category (e.g., Lease Agreement, Employment Contract)",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "whatIsThis": {
+          "type": "string",
+          "description": "Plain-language summary explaining what the document is",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "keyPoints": {
+          "type": "array",
+          "description": "Key takeaways extracted from the document"
+        },
+        "risksAndRedFlags": {
+          "type": "array",
+          "description": "Hidden clauses, financial commitments, and red flags"
+        },
+        "actionPlan": {
+          "type": "array",
+          "description": "Prioritized next steps for the user"
+        },
+        "extractedFields": {
+          "type": "array",
+          "description": "Structured key-value metadata extracted from the document"
+        },
+        "groundedContext": {
+          "type": "string",
+          "description": "Extracted factual digest for follow-up Q&A grounded in the document",
+          "minLength": 0,
+          "maxLength": 15000
+        },
+        "embedding": {
+          "type": "array",
+          "description": "768-dimensional semantic embedding vector from gemini-embedding-2"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": [
+        "ownerId",
+        "fileName",
+        "mimeType",
+        "fileSize",
+        "language",
+        "title",
+        "documentType",
+        "whatIsThis",
+        "keyPoints",
+        "risksAndRedFlags",
+        "actionPlan",
+        "extractedFields",
+        "groundedContext",
+        "embedding",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private user profile storing preferred language and onboarding status."
+    },
+    "/documents/{documentId}": {
+      "schema": {
+        "$ref": "#/entities/DocumentAnalysis"
+      },
+      "description": "User-owned document analysis records with risks, action plan, extracted data, and semantic embedding."
+    }
+  }
+}

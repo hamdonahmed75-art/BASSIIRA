@@ -1,0 +1,143 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidLanguage(lang) {
+      return lang is string && lang.size() <= 16 && lang in ['ar', 'darija', 'fr', 'en'];
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'photoURL',
+          'preferredLanguage', 'onboardingCompleted', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL',
+          'preferredLanguage', 'onboardingCompleted', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 320
+        && data.displayName is string && data.displayName.size() <= 200
+        && data.photoURL is string && data.photoURL.size() <= 2048
+        && isValidLanguage(data.preferredLanguage)
+        && data.onboardingCompleted is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocumentAnalysis(data) {
+      return data.keys().hasAll([
+          'ownerId', 'fileName', 'mimeType', 'fileSize', 'language',
+          'title', 'documentType', 'whatIsThis', 'keyPoints',
+          'risksAndRedFlags', 'actionPlan', 'extractedFields',
+          'groundedContext', 'embedding', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'fileName', 'mimeType', 'fileSize', 'language',
+          'title', 'documentType', 'whatIsThis', 'keyPoints',
+          'risksAndRedFlags', 'actionPlan', 'extractedFields',
+          'groundedContext', 'embedding', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 150
+        && (data.fileSize is int || data.fileSize is float) && data.fileSize >= 0 && data.fileSize <= 52428800
+        && isValidLanguage(data.language)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && data.documentType is string && data.documentType.size() >= 1 && data.documentType.size() <= 120
+        && data.whatIsThis is string && data.whatIsThis.size() >= 1 && data.whatIsThis.size() <= 8000
+        && data.keyPoints is list && data.keyPoints.size() <= 20
+        && (data.keyPoints.size() == 0 || (data.keyPoints[0] is string && data.keyPoints[0].size() <= 800))
+        && data.risksAndRedFlags is list && data.risksAndRedFlags.size() <= 20
+        && (data.risksAndRedFlags.size() == 0 || data.risksAndRedFlags[0] is map)
+        && data.actionPlan is list && data.actionPlan.size() <= 20
+        && (data.actionPlan.size() == 0 || data.actionPlan[0] is map)
+        && data.extractedFields is list && data.extractedFields.size() <= 25
+        && (data.extractedFields.size() == 0 || data.extractedFields[0] is map)
+        && data.groundedContext is string && data.groundedContext.size() <= 15000
+        && data.embedding is list && data.embedding.size() <= 768
+        && (data.embedding.size() == 0 || (data.embedding[0] is int || data.embedding[0] is float))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'photoURL', 'preferredLanguage', 'onboardingCompleted', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    match /documents/{documentId} {
+      allow get: if isValidId(documentId)
+        && isVerifiedUser()
+        && existing().ownerId == request.auth.uid;
+      allow list: if isVerifiedUser()
+        && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(documentId)
+        && isVerifiedUser()
+        && isValidDocumentAnalysis(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(documentId)
+        && isVerifiedUser()
+        && existing().ownerId == request.auth.uid
+        && isValidDocumentAnalysis(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'language', 'whatIsThis', 'keyPoints',
+          'risksAndRedFlags', 'actionPlan', 'extractedFields',
+          'groundedContext', 'embedding', 'updatedAt'
+        ]);
+      allow delete: if isValidId(documentId)
+        && isVerifiedUser()
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}
