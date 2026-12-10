@@ -220,7 +220,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     setIsAnalyzing(true);
     setActiveDoc(null);
 
-    try {
+    const executeAnalyzeStream = async (attempt: number): Promise<DocumentAnalysis> => {
       const prepared = await prepareFileBase64(file);
       const res = await fetch('/api/analyze-stream', {
         method: 'POST',
@@ -236,10 +236,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
       if (!res.ok || !res.body) {
         const errPayload = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
-        if (res.status === 503 || errPayload.code === 'MODEL_BUSY') {
+        const isBusy = res.status === 503 || res.status === 429 || errPayload.code === 'MODEL_BUSY';
+        if (isBusy && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1200));
+          return executeAnalyzeStream(1);
+        }
+        if (isBusy) {
           throw new Error(t.modelBusyError);
         }
-        throw new Error(errPayload.error || t.modelBusyError);
+        throw new Error(errPayload.error || t.analyzeErrorTitle);
       }
 
       const newId = generateDocId();
@@ -270,7 +275,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let sseBuffer = '';
-      let streamError: string | null = null;
+      let streamError: { message: string; isBusy: boolean } | null = null;
 
       const processEventBlock = (block: string) => {
         let eventName = 'message';
@@ -286,10 +291,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
         const payload = JSON.parse(dataLine) as Record<string, unknown>;
         if (eventName === 'error') {
-          streamError =
-            payload.code === 'MODEL_BUSY'
-              ? t.modelBusyError
-              : String(payload.error || t.modelBusyError);
+          const isBusy = payload.code === 'MODEL_BUSY';
+          streamError = {
+            isBusy,
+            message: isBusy ? t.modelBusyError : String(payload.error || t.analyzeErrorTitle),
+          };
           return;
         }
         if (eventName === 'done') {
@@ -379,19 +385,33 @@ export const Dashboard: React.FC<DashboardProps> = ({
       }
 
       if (streamError) {
-        throw new Error(streamError);
+        const { isBusy, message } = streamError as { isBusy: boolean; message: string };
+        if (isBusy && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1200));
+          return executeAnalyzeStream(1);
+        }
+        throw new Error(message);
       }
 
       if (!workingDoc.whatIsThis) {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1200));
+          return executeAnalyzeStream(1);
+        }
         throw new Error(t.modelBusyError);
       }
 
+      return workingDoc;
+    };
+
+    try {
+      const workingDoc = await executeAnalyzeStream(0);
       setActiveDoc(workingDoc);
       setDocuments((prev) => [workingDoc, ...prev]);
       computeEmbeddingInBackground(workingDoc);
     } catch (err) {
       setActiveDoc(null);
-      setAnalyzeError(err instanceof Error ? err.message : t.modelBusyError);
+      setAnalyzeError(err instanceof Error ? err.message : t.analyzeErrorTitle);
     } finally {
       setIsAnalyzing(false);
     }

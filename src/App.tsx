@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Analytics } from '@vercel/analytics/react';
 import { SupportedLanguage } from './types';
 import { isRtlLanguage } from './i18n/translations';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -71,6 +72,7 @@ export default function App() {
   return (
     <ErrorBoundary>
       <BaseeraApp />
+      <Analytics />
     </ErrorBoundary>
   );
 }

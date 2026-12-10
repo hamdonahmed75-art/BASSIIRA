@@ -248,11 +248,6 @@ export const SpeechPlayer: React.FC<SpeechPlayerProps> = ({
         const audioUrl = await fetchAudioUrl(segments[index].text, controller.signal);
         if (sessionRef.current !== sessionToken) return;
 
-        // Prefetch the next segment silently so transitions have zero gap
-        if (index + 1 < segments.length) {
-          void fetchAudioUrl(segments[index + 1].text).catch(() => undefined);
-        }
-
         if (!audioRef.current) {
           audioRef.current = new Audio();
         }
@@ -281,6 +276,15 @@ export const SpeechPlayer: React.FC<SpeechPlayerProps> = ({
         }
 
         setStatus('playing');
+
+        // Stagger prefetch of next segment cleanly so we don't burst concurrent TTS calls
+        if (index + 1 < segments.length) {
+          window.setTimeout(() => {
+            if (sessionRef.current === sessionToken) {
+              void fetchAudioUrl(segments[index + 1].text).catch(() => undefined);
+            }
+          }, 800);
+        }
       } catch (err) {
         if (controller.signal.aborted || sessionRef.current !== sessionToken) {
           return;

@@ -3,6 +3,7 @@ import express from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
@@ -168,6 +169,66 @@ function normalizeMimeType(mimeType: string, fileName: string): string {
   return extMap[ext] || lower || 'application/octet-stream';
 }
 
+const OFFICE_XML_MIMES = new Set([
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
+
+function extractOfficeXmlText(zipBuffer: Buffer): string {
+  const texts: string[] = [];
+  let offset = 0;
+  // Walk ZIP local file headers (PK\x03\x04)
+  while (offset + 30 < zipBuffer.length) {
+    if (zipBuffer.readUInt32LE(offset) !== 0x04034b50) {
+      offset += 1;
+      continue;
+    }
+    const compressionMethod = zipBuffer.readUInt16LE(offset + 8);
+    const compressedSize = zipBuffer.readUInt32LE(offset + 18);
+    const fileNameLen = zipBuffer.readUInt16LE(offset + 26);
+    const extraLen = zipBuffer.readUInt16LE(offset + 28);
+    const nameStart = offset + 30;
+    const dataStart = nameStart + fileNameLen + extraLen;
+    if (dataStart + compressedSize > zipBuffer.length) break;
+
+    const entryName = zipBuffer.toString('utf8', nameStart, nameStart + fileNameLen);
+    if (
+      entryName.endsWith('.xml') &&
+      (entryName.startsWith('word/') ||
+        entryName.startsWith('xl/') ||
+        entryName.startsWith('ppt/'))
+    ) {
+      const compressedData = zipBuffer.subarray(dataStart, dataStart + compressedSize);
+      try {
+        const xmlBuf =
+          compressionMethod === 8
+            ? zlib.inflateRawSync(compressedData)
+            : compressionMethod === 0
+            ? compressedData
+            : null;
+        if (xmlBuf) {
+          const stripped = xmlBuf
+            .toString('utf8')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&amp;/g, '&')
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&quot;/g, '"')
+            .replace(/&apos;/g, "'")
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (stripped) texts.push(stripped);
+        }
+      } catch {
+        // Ignore individual malformed zip entries
+      }
+    }
+    offset = dataStart + Math.max(compressedSize, 1);
+  }
+  return texts.join('\n').slice(0, 60000);
+}
+
 async function createDocumentPart(
   ai: GoogleGenAI,
   fileBase64: string,
@@ -175,6 +236,18 @@ async function createDocumentPart(
   fileName: string
 ): Promise<{ part: Record<string, unknown>; uploadedFileName?: string }> {
   const buffer = Buffer.from(fileBase64, 'base64');
+
+  if (OFFICE_XML_MIMES.has(mimeType)) {
+    const extracted = extractOfficeXmlText(buffer);
+    if (extracted) {
+      return {
+        part: {
+          text: `Extracted content from ${fileName}:\n\n${extracted}`,
+        },
+      };
+    }
+  }
+
   const maxInlineBytes = 15 * 1024 * 1024;
 
   if (buffer.byteLength <= maxInlineBytes) {
@@ -212,6 +285,10 @@ async function createDocumentPart(
   }
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function isTransientBusyError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
   return (
@@ -221,7 +298,9 @@ function isTransientBusyError(error: unknown): boolean {
     msg.includes('429') ||
     msg.includes('RESOURCE_EXHAUSTED') ||
     msg.includes('overloaded') ||
-    msg.includes('FIRST_TOKEN_TIMEOUT')
+    msg.includes('FIRST_TOKEN_TIMEOUT') ||
+    msg.includes('fetch failed') ||
+    msg.includes('ECONNRESET')
   );
 }
 
@@ -354,11 +433,11 @@ app.post('/api/analyze-stream', async (req, res) => {
     const systemInstruction =
       'You are Baseera (بصيرة), an ultra-fast document analyst. Output strictly valid NDJSON lines grounded in the file. Keep every field concise.';
 
-    const streamFromModel = async (useFallbackModel: boolean) => {
-      const model = useFallbackModel ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
-      const config = useFallbackModel
-        ? { systemInstruction }
-        : { systemInstruction, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
+    const streamFromModel = async (useSecondaryModel: boolean) => {
+      const model = useSecondaryModel ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite';
+      const config = useSecondaryModel
+        ? { systemInstruction, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+        : { systemInstruction };
 
       const streamIter = await ai.models.generateContentStream({
         model,
@@ -391,11 +470,10 @@ app.post('/api/analyze-stream', async (req, res) => {
       let firstChunk = true;
 
       while (true) {
-        let nextPromise = iterator.next();
-        if (firstChunk && !useFallbackModel) {
-          // If primary model stalls > 4.5s before first token, fall back immediately for speed
+        const nextPromise = iterator.next();
+        if (firstChunk && !useSecondaryModel) {
           const timeoutPromise = new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('FIRST_TOKEN_TIMEOUT')), 4500)
+            setTimeout(() => reject(new Error('FIRST_TOKEN_TIMEOUT')), 12000)
           );
           const result = await Promise.race([nextPromise, timeoutPromise]);
           firstChunk = false;
@@ -427,8 +505,16 @@ app.post('/api/analyze-stream', async (req, res) => {
     try {
       await streamFromModel(false);
     } catch (primaryErr) {
-      if (isTransientBusyError(primaryErr)) {
-        await streamFromModel(true);
+      if (
+        isTransientBusyError(primaryErr) ||
+        (primaryErr instanceof Error && primaryErr.message === 'Empty stream response.')
+      ) {
+        await sleep(500);
+        try {
+          await streamFromModel(false);
+        } catch {
+          await streamFromModel(true);
+        }
       } else {
         throw primaryErr;
       }
@@ -557,24 +643,24 @@ app.post('/api/analyze', async (req, res) => {
     let analysisResponse;
     try {
       analysisResponse = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-3.5-flash-lite',
         contents: { parts: [part, { text: analysisPrompt }] },
         config: {
           systemInstruction: sharedSystemInstruction,
           responseMimeType: 'application/json',
           responseSchema: baseSchema,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
     } catch (primaryErr) {
       if (isTransientBusyError(primaryErr)) {
         analysisResponse = await ai.models.generateContent({
-          model: 'gemini-3.5-flash-lite',
+          model: 'gemini-4-hydrogen',
           contents: { parts: [part, { text: analysisPrompt }] },
           config: {
             systemInstruction: sharedSystemInstruction,
             responseMimeType: 'application/json',
             responseSchema: baseSchema,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           },
         });
       } else {
@@ -724,13 +810,13 @@ app.post('/api/ask-stream', async (req, res) => {
     const askInstruction =
       'You are Baseera (بصيرة). Answer questions strictly grounded in the user document.';
 
-    const runStream = async (useFallback: boolean) => {
+    const runStream = async (useSecondary: boolean) => {
       const streamIter = await ai.models.generateContentStream({
-        model: useFallback ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen',
+        model: useSecondary ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite',
         contents: { parts },
-        config: useFallback
-          ? { systemInstruction: askInstruction }
-          : { systemInstruction: askInstruction, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+        config: useSecondary
+          ? { systemInstruction: askInstruction, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : { systemInstruction: askInstruction },
       });
 
       const iterator = streamIter[Symbol.asyncIterator]();
@@ -738,11 +824,11 @@ app.post('/api/ask-stream', async (req, res) => {
       while (true) {
         const nextPromise = iterator.next();
         const result =
-          firstChunk && !useFallback
+          firstChunk && !useSecondary
             ? await Promise.race([
                 nextPromise,
                 new Promise<never>((_, reject) =>
-                  setTimeout(() => reject(new Error('FIRST_TOKEN_TIMEOUT')), 4000)
+                  setTimeout(() => reject(new Error('FIRST_TOKEN_TIMEOUT')), 8000)
                 ),
               ])
             : await nextPromise;
@@ -826,19 +912,19 @@ app.post('/api/ask', async (req, res) => {
     let response;
     try {
       response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-3.5-flash-lite',
         contents: { parts },
-        config: {
-          ...askConfig,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
+        config: askConfig,
       });
     } catch (primaryErr) {
       if (isTransientBusyError(primaryErr)) {
         response = await ai.models.generateContent({
-          model: 'gemini-3.5-flash-lite',
+          model: 'gemini-4-hydrogen',
           contents: { parts },
-          config: askConfig,
+          config: {
+            ...askConfig,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
         });
       } else {
         throw primaryErr;
@@ -957,8 +1043,8 @@ app.post('/api/tts', async (req, res) => {
 
   const spokenText = rawText.slice(0, 2800);
 
-  try {
-    const response = await ttsAi.models.generateContent({
+  const synthesizeOnce = async () => {
+    return ttsAi.models.generateContent({
       model: 'gemini-3.8-flash-lite-tts',
       contents: [
         {
@@ -982,6 +1068,29 @@ app.post('/api/tts', async (req, res) => {
         },
       },
     });
+  };
+
+  try {
+    let response;
+    try {
+      response = await synthesizeOnce();
+    } catch (firstErr) {
+      if (isTransientBusyError(firstErr)) {
+        await sleep(750);
+        try {
+          response = await synthesizeOnce();
+        } catch (secondErr) {
+          if (isTransientBusyError(secondErr)) {
+            await sleep(1400);
+            response = await synthesizeOnce();
+          } else {
+            throw secondErr;
+          }
+        }
+      } else {
+        throw firstErr;
+      }
+    }
 
     const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
     if (!base64Audio) {
@@ -1000,6 +1109,11 @@ app.post('/api/tts', async (req, res) => {
 });
 
 async function startServer() {
+  // Prevent non-Vercel previews from returning HTML for /_vercel/insights/* requests
+  app.use('/_vercel', (_req, res) => {
+    res.status(204).end();
+  });
+
   if (isProduction) {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
