@@ -146,6 +146,7 @@ const SUPPORTED_INLINE_MIMES = new Set([
 function normalizeMimeType(mimeType: string, fileName: string): string {
   const lower = (mimeType || '').toLowerCase().trim();
   if (lower === 'image/jpg') return 'image/jpeg';
+  if (lower === 'application/x-pdf') return 'application/pdf';
   if (lower && SUPPORTED_INLINE_MIMES.has(lower)) return lower;
 
   const ext = path.extname(fileName || '').toLowerCase();
@@ -502,21 +503,114 @@ app.post('/api/analyze-stream', async (req, res) => {
       }
     };
 
+    const runStructuredFallback = async () => {
+      const structuredPrompt = [
+        `Analyze the attached document ("${body.fileName}", MIME: ${mimeType}).`,
+        languageDirective,
+        'Be concise and direct. Return valid JSON matching the schema.',
+      ].join('\n');
+
+      const fallbackRes = await ai.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: { parts: [part, { text: structuredPrompt }] },
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              documentType: { type: Type.STRING },
+              whatIsThis: { type: Type.STRING },
+              keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+              risksAndRedFlags: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    severity: { type: Type.STRING },
+                    title: { type: Type.STRING },
+                    explanation: { type: Type.STRING },
+                    clauseReference: { type: Type.STRING },
+                  },
+                  required: ['severity', 'title', 'explanation', 'clauseReference'],
+                },
+              },
+              actionPlan: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    stepNumber: { type: Type.INTEGER },
+                    action: { type: Type.STRING },
+                    priority: { type: Type.STRING },
+                    deadlineHint: { type: Type.STRING },
+                  },
+                  required: ['stepNumber', 'action', 'priority', 'deadlineHint'],
+                },
+              },
+              extractedFields: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    label: { type: Type.STRING },
+                    value: { type: Type.STRING },
+                  },
+                  required: ['label', 'value'],
+                },
+              },
+            },
+            required: ['title', 'documentType', 'whatIsThis', 'keyPoints', 'risksAndRedFlags', 'actionPlan', 'extractedFields'],
+          },
+        },
+      });
+
+      const raw = (fallbackRes.text ?? '').trim();
+      if (!raw) throw new Error('Empty structured fallback response.');
+      const parsed = JSON.parse(raw) as {
+        title?: string;
+        documentType?: string;
+        whatIsThis?: string;
+        keyPoints?: string[];
+        risksAndRedFlags?: Array<{ severity?: string; title?: string; explanation?: string; clauseReference?: string }>;
+        actionPlan?: Array<{ stepNumber?: number; action?: string; priority?: string; deadlineHint?: string }>;
+        extractedFields?: Array<{ label?: string; value?: string }>;
+      };
+
+      sendEvent('item', {
+        type: 'summary',
+        title: parsed.title || body.fileName,
+        documentType: parsed.documentType || 'Document',
+        whatIsThis: parsed.whatIsThis || '',
+      });
+      for (const kp of parsed.keyPoints || []) {
+        sendEvent('item', { type: 'keyPoint', text: kp });
+      }
+      for (const r of parsed.risksAndRedFlags || []) {
+        sendEvent('item', { type: 'risk', ...r });
+      }
+      for (const a of parsed.actionPlan || []) {
+        sendEvent('item', { type: 'action', ...a });
+      }
+      for (const f of parsed.extractedFields || []) {
+        sendEvent('item', { type: 'field', ...f });
+      }
+    };
+
     try {
       await streamFromModel(false);
     } catch (primaryErr) {
-      if (
-        isTransientBusyError(primaryErr) ||
-        (primaryErr instanceof Error && primaryErr.message === 'Empty stream response.')
-      ) {
-        await sleep(500);
-        try {
-          await streamFromModel(false);
-        } catch {
+      console.warn('Primary stream failed, falling back to structured JSON:', primaryErr);
+      try {
+        await runStructuredFallback();
+      } catch (structuredErr) {
+        if (isTransientBusyError(structuredErr)) {
+          await sleep(600);
           await streamFromModel(true);
+        } else {
+          throw structuredErr;
         }
-      } else {
-        throw primaryErr;
       }
     }
 
@@ -1110,9 +1204,11 @@ app.post('/api/tts', async (req, res) => {
 
 async function startServer() {
   // Prevent non-Vercel previews from returning HTML for /_vercel/insights/* requests
-  app.use('/_vercel', (_req, res) => {
-    res.status(204).end();
-  });
+  if (!process.env.VERCEL) {
+    app.use('/_vercel', (_req, res) => {
+      res.status(204).end();
+    });
+  }
 
   if (isProduction) {
     const distPath = path.resolve(__dirname, 'dist');

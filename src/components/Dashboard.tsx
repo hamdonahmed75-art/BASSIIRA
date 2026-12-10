@@ -55,10 +55,14 @@ function saveLocalDocuments(docs: DocumentAnalysis[]): void {
 }
 
 async function prepareFileBase64(file: File): Promise<{ base64: string; mimeType: string }> {
+  const looksLikeImage =
+    file.type.startsWith('image/') ||
+    /\.(jpe?g|png|webp|bmp)$/i.test(file.name);
   const isCompressibleImage =
-    file.type.startsWith('image/') &&
+    looksLikeImage &&
     file.type !== 'image/gif' &&
-    file.size > 200 * 1024;
+    !/\.heic$|\.heif$/i.test(file.name) &&
+    file.size > 120 * 1024;
 
   if (isCompressibleImage) {
     try {
@@ -220,6 +224,48 @@ export const Dashboard: React.FC<DashboardProps> = ({
     setIsAnalyzing(true);
     setActiveDoc(null);
 
+    const executeNonStreamAnalyze = async (
+      prepared: { base64: string; mimeType: string }
+    ): Promise<DocumentAnalysis> => {
+      const res = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name,
+          mimeType: prepared.mimeType,
+          fileBase64: prepared.base64,
+          fileSize: file.size,
+          language,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<DocumentAnalysis> & {
+        error?: string;
+        code?: string;
+      };
+      if (!res.ok || !data.whatIsThis) {
+        const isBusy = res.status === 503 || res.status === 429 || data.code === 'MODEL_BUSY';
+        throw new Error(isBusy ? t.modelBusyError : data.error || t.analyzeErrorTitle);
+      }
+      return {
+        id: generateDocId(),
+        ownerId: 'local',
+        fileName: file.name.slice(0, 250),
+        mimeType: data.mimeType || prepared.mimeType || 'application/octet-stream',
+        fileSize: file.size,
+        language,
+        title: String(data.title || file.name),
+        documentType: String(data.documentType || 'Document'),
+        whatIsThis: String(data.whatIsThis || ''),
+        keyPoints: Array.isArray(data.keyPoints) ? data.keyPoints : [],
+        risksAndRedFlags: Array.isArray(data.risksAndRedFlags) ? data.risksAndRedFlags : [],
+        actionPlan: Array.isArray(data.actionPlan) ? data.actionPlan : [],
+        extractedFields: Array.isArray(data.extractedFields) ? data.extractedFields : [],
+        groundedContext: String(data.groundedContext || ''),
+        embedding: [],
+        createdAtMillis: Date.now(),
+      };
+    };
+
     const executeAnalyzeStream = async (attempt: number): Promise<DocumentAnalysis> => {
       const prepared = await prepareFileBase64(file);
       const res = await fetch('/api/analyze-stream', {
@@ -237,14 +283,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
       if (!res.ok || !res.body) {
         const errPayload = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
         const isBusy = res.status === 503 || res.status === 429 || errPayload.code === 'MODEL_BUSY';
-        if (isBusy && attempt === 0) {
-          await new Promise((r) => setTimeout(r, 1200));
+        if (!isBusy) {
+          return executeNonStreamAnalyze(prepared);
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 900));
           return executeAnalyzeStream(1);
         }
-        if (isBusy) {
-          throw new Error(t.modelBusyError);
-        }
-        throw new Error(errPayload.error || t.analyzeErrorTitle);
+        throw new Error(t.modelBusyError);
       }
 
       const newId = generateDocId();
@@ -280,7 +326,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       const processEventBlock = (block: string) => {
         let eventName = 'message';
         let dataLine = '';
-        for (const line of block.split('\n')) {
+        for (const line of block.split(/\r?\n/)) {
           if (line.startsWith('event:')) {
             eventName = line.slice(6).trim();
           } else if (line.startsWith('data:')) {
@@ -289,7 +335,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
         }
         if (!dataLine) return;
 
-        const payload = JSON.parse(dataLine) as Record<string, unknown>;
+        let payload: Record<string, unknown>;
+        try {
+          payload = JSON.parse(dataLine) as Record<string, unknown>;
+        } catch {
+          return;
+        }
         if (eventName === 'error') {
           const isBusy = payload.code === 'MODEL_BUSY';
           streamError = {
@@ -371,7 +422,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         const { done, value } = await reader.read();
         if (done) break;
         sseBuffer += decoder.decode(value, { stream: true });
-        const blocks = sseBuffer.split('\n\n');
+        const blocks = sseBuffer.split(/\r?\n\r?\n/);
         sseBuffer = blocks.pop() ?? '';
         for (const block of blocks) {
           if (block.trim()) {
@@ -387,18 +438,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
       if (streamError) {
         const { isBusy, message } = streamError as { isBusy: boolean; message: string };
         if (isBusy && attempt === 0) {
-          await new Promise((r) => setTimeout(r, 1200));
+          await new Promise((r) => setTimeout(r, 900));
           return executeAnalyzeStream(1);
+        }
+        if (!isBusy) {
+          return executeNonStreamAnalyze(prepared);
         }
         throw new Error(message);
       }
 
       if (!workingDoc.whatIsThis) {
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 1200));
-          return executeAnalyzeStream(1);
-        }
-        throw new Error(t.modelBusyError);
+        return executeNonStreamAnalyze(prepared);
       }
 
       return workingDoc;
